@@ -113,25 +113,117 @@ pub async fn discover() -> ResultType<()> {
     Ok(())
 }
 
-pub fn send_wol(id: String) {
-    let interfaces = default_net::get_interfaces();
-    for peer in &config::LanPeers::load().peers {
-        if peer.id == id {
-            for (_, mac) in peer.ip_mac.iter() {
-                if let Ok(mac_addr) = mac.parse() {
-                    for interface in &interfaces {
-                        for ipv4 in &interface.ipv4 {
-                            // remove below mask check to avoid unexpected bug
-                            // if (u32::from(ipv4.addr) & u32::from(ipv4.netmask)) == (u32::from(peer_ip) & u32::from(ipv4.netmask))
-                            log::info!("Send wol to {mac_addr} of {}", ipv4.addr);
-                            allow_err!(wol::send_wol(mac_addr, None, Some(IpAddr::V4(ipv4.addr))));
-                        }
-                    }
-                }
-            }
-            break;
+pub const OPTION_WOL_MAC: &str = "wol_mac";
+pub const OPTION_WOL_AUTO: &str = "wol_auto";
+
+fn parse_mac_addr(raw: &str) -> Option<wol::MacAddr> {
+    let normalized = raw.trim().replace('-', ":");
+    if normalized.is_empty() {
+        return None;
+    }
+    normalized.parse::<wol::MacAddr>().ok()
+}
+
+fn strip_port(id: &str) -> &str {
+    if id.parse::<SocketAddr>().is_ok() {
+        return id.rsplit_once(':').map(|(host, _)| host).unwrap_or(id);
+    }
+    if let Some((host, port)) = id.rsplit_once(':') {
+        if !host.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            return host;
         }
     }
+    id
+}
+
+fn resolve_wol_macs_from(
+    id: &str,
+    configured_mac: Option<&str>,
+    lan_peers: &[config::DiscoveryPeer],
+) -> Vec<wol::MacAddr> {
+    if let Some(mac) = configured_mac.and_then(parse_mac_addr) {
+        return vec![mac];
+    }
+
+    let mut macs = Vec::new();
+    let ip_key = strip_port(id);
+    for peer in lan_peers {
+        let iter: Box<dyn Iterator<Item = &String>> = if peer.id == id {
+            Box::new(peer.ip_mac.values())
+        } else {
+            Box::new(peer.ip_mac.get(ip_key).into_iter())
+        };
+        for raw in iter {
+            if let Some(mac) = parse_mac_addr(raw) {
+                if !macs.contains(&mac) {
+                    macs.push(mac);
+                }
+            }
+        }
+    }
+    macs
+}
+
+pub fn resolve_wol_macs(id: &str) -> Vec<wol::MacAddr> {
+    let peer_cfg = config::PeerConfig::load(id);
+    if let Some(mac) = peer_cfg
+        .options
+        .get(OPTION_WOL_MAC)
+        .map(String::as_str)
+        .and_then(parse_mac_addr)
+    {
+        return vec![mac];
+    }
+    let lan_peers = config::LanPeers::load().peers;
+    resolve_wol_macs_from(id, None, &lan_peers)
+}
+
+pub fn auto_wol_macs(id: &str) -> Vec<wol::MacAddr> {
+    let peer_cfg = config::PeerConfig::load(id);
+    let enabled = peer_cfg
+        .options
+        .get(OPTION_WOL_AUTO)
+        .map(|v| v == "Y")
+        .unwrap_or(false);
+    if !enabled {
+        return Vec::new();
+    }
+    if let Some(mac) = peer_cfg
+        .options
+        .get(OPTION_WOL_MAC)
+        .map(String::as_str)
+        .and_then(parse_mac_addr)
+    {
+        return vec![mac];
+    }
+    let lan_peers = config::LanPeers::load().peers;
+    resolve_wol_macs_from(id, None, &lan_peers)
+}
+
+pub fn send_wol_macs(macs: &[wol::MacAddr]) {
+    let interfaces = default_net::get_interfaces();
+    for &mac_addr in macs {
+        for interface in &interfaces {
+            for ipv4 in &interface.ipv4 {
+                if ipv4.addr.is_loopback() {
+                    continue;
+                }
+                // remove below mask check to avoid unexpected bug
+                // if (u32::from(ipv4.addr) & u32::from(ipv4.netmask)) == (u32::from(peer_ip) & u32::from(ipv4.netmask))
+                log::info!("Send wol to {mac_addr} of {}", ipv4.addr);
+                allow_err!(wol::send_wol(mac_addr, None, Some(IpAddr::V4(ipv4.addr))));
+            }
+        }
+    }
+}
+
+pub fn send_wol(id: String) {
+    let macs = resolve_wol_macs(&id);
+    if macs.is_empty() {
+        log::warn!("No WOL MAC address configured or discovered for {id}");
+        return;
+    }
+    send_wol_macs(&macs);
 }
 
 #[inline]
@@ -364,8 +456,10 @@ async fn handle_received_peers(
 
 #[cfg(test)]
 mod tests {
-    use super::is_local_ping;
+    use super::{is_local_ping, parse_mac_addr, resolve_wol_macs_from};
     use default_net::{ip::Ipv4Net, Interface};
+    use hbb_common::config::DiscoveryPeer;
+    use std::collections::HashMap;
 
     #[test]
     fn answers_only_local_pings() {
@@ -386,5 +480,69 @@ mod tests {
         ] {
             assert!(is_local_ping(ip.into(), interfaces), "{ip:?}");
         }
+    }
+
+    #[test]
+    fn parses_mac_addresses() {
+        let expected = wol::MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        assert_eq!(parse_mac_addr("AA:BB:CC:DD:EE:FF"), Some(expected));
+        assert_eq!(parse_mac_addr("aa-bb-cc-dd-ee-ff"), Some(expected));
+        assert_eq!(parse_mac_addr("  aa:bb:cc:dd:ee:ff  "), Some(expected));
+        assert_eq!(parse_mac_addr(""), None);
+        assert_eq!(parse_mac_addr("not-a-mac"), None);
+    }
+
+    #[test]
+    fn resolves_configured_and_discovered_wol_macs_with_dedup() {
+        let lan_peers = vec![
+            DiscoveryPeer {
+                id: "123456789".to_owned(),
+                ip_mac: HashMap::from([
+                    ("192.168.178.72".to_owned(), "aa:bb:cc:dd:ee:ff".to_owned()),
+                    ("192.168.178.73".to_owned(), "02:00:00:00:00:01".to_owned()),
+                ]),
+                ..Default::default()
+            },
+            DiscoveryPeer {
+                id: "987654321".to_owned(),
+                ip_mac: HashMap::from([("10.0.0.5".to_owned(), "02:00:00:00:00:02".to_owned())]),
+                ..Default::default()
+            },
+        ];
+
+        // Valid configured MAC takes precedence without pulling LAN discovery entries.
+        let macs = resolve_wol_macs_from(
+            "123456789",
+            Some("AA-BB-CC-DD-EE-FF"),
+            &lan_peers,
+        );
+        assert_eq!(
+            macs,
+            vec![wol::MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])]
+        );
+
+        // Without configured MAC, falls back to LAN discovery by ID (deduplicated).
+        let mut dup_lan_peers = lan_peers.clone();
+        dup_lan_peers.push(DiscoveryPeer {
+            id: "123456789".to_owned(),
+            ip_mac: HashMap::from([("192.168.178.74".to_owned(), "AA-BB-CC-DD-EE-FF".to_owned())]),
+            ..Default::default()
+        });
+        let macs = resolve_wol_macs_from("123456789", None, &dup_lan_peers);
+        assert_eq!(macs.len(), 2);
+        assert!(macs.contains(&wol::MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])));
+        assert!(macs.contains(&wol::MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x01])));
+
+        // Matches direct IPv4 peer without port.
+        let macs = resolve_wol_macs_from("192.168.178.72", None, &lan_peers);
+        assert_eq!(macs, vec![wol::MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])]);
+
+        // Matches direct IPv4 peer with port.
+        let macs = resolve_wol_macs_from("192.168.178.72:21118", None, &lan_peers);
+        assert_eq!(macs, vec![wol::MacAddr([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])]);
+
+        // Configured MAC works without any LAN discovery entry.
+        let macs = resolve_wol_macs_from("192.168.178.99", Some("11:22:33:44:55:66"), &lan_peers);
+        assert_eq!(macs, vec![wol::MacAddr([0x11, 0x22, 0x33, 0x44, 0x55, 0x66])]);
     }
 }

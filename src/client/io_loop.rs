@@ -25,6 +25,22 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+#[cfg(not(target_os = "ios"))]
+const AUTO_WOL_TIMEOUT: Duration = Duration::from_secs(45);
+#[cfg(not(target_os = "ios"))]
+const AUTO_WOL_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+#[cfg(not(target_os = "ios"))]
+const AUTO_WOL_RESEND_INTERVAL: Duration = Duration::from_secs(5);
+
+#[cfg(not(target_os = "ios"))]
+async fn wait_for_close(rx: &mut mpsc::UnboundedReceiver<Data>) {
+    loop {
+        match rx.recv().await {
+            None | Some(Data::Close) => break,
+            Some(_) => {}
+        }
+    }
+}
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -202,14 +218,64 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
-        match Client::start(
-            &self.handler.get_id(),
-            key,
-            token,
-            conn_type,
-            self.handler.clone(),
-        )
-        .await
+        let peer_id = self.handler.get_id();
+        #[cfg(not(target_os = "ios"))]
+        let wol_macs = crate::lan::auto_wol_macs(&peer_id);
+        #[cfg(target_os = "ios")]
+        let wol_macs: Vec<()> = Vec::new();
+
+        let start_res = if wol_macs.is_empty() {
+            Client::start(&peer_id, key, token, conn_type, self.handler.clone()).await
+        } else {
+            #[cfg(not(target_os = "ios"))]
+            {
+                crate::lan::send_wol_macs(&wol_macs);
+                #[cfg(feature = "flutter")]
+                self.handler.msgbox(
+                    "wol-waking",
+                    "",
+                    "WOL is sent, machine is waking up...",
+                    "",
+                );
+                let wol_deadline = Instant::now() + AUTO_WOL_TIMEOUT;
+                let mut last_wol_sent = Instant::now();
+                loop {
+                    let res = tokio::select! {
+                        r = Client::start(&peer_id, key, token, conn_type, self.handler.clone()) => r,
+                        _ = wait_for_close(&mut self.receiver) => {
+                            self.handle_disconnected(round);
+                            return;
+                        }
+                    };
+                    match res {
+                        Ok(conn) => break Ok(conn),
+                        Err(err) => {
+                            if Instant::now() >= wol_deadline {
+                                break Err(err);
+                            }
+                            log::info!("Auto-WOL retry for {peer_id} after connect error: {err}");
+                            tokio::select! {
+                                _ = tokio::time::sleep(AUTO_WOL_RETRY_INTERVAL) => {}
+                                _ = wait_for_close(&mut self.receiver) => {
+                                    self.handle_disconnected(round);
+                                    return;
+                                }
+                            }
+                            if last_wol_sent.elapsed() >= AUTO_WOL_RESEND_INTERVAL {
+                                crate::lan::send_wol_macs(&wol_macs);
+                                last_wol_sent = Instant::now();
+                            }
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "ios")]
+            {
+                unreachable!()
+            }
+        };
+
+        match start_res
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
                 self.handler

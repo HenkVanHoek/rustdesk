@@ -783,14 +783,52 @@ abstract class BasePeerCard extends StatelessWidget {
   }
 
   @protected
-  MenuEntryBase<String> _wolAction(String id) {
+  MenuEntryBase<String> _wolAction(BuildContext context, String id) {
     return MenuEntryButton<String>(
-      childBuilder: (TextStyle? style) => Text(
-        translate('WOL'),
-        style: style,
-      ),
+      childBuilder: (TextStyle? style) => Container(
+          alignment: AlignmentDirectional.center,
+          height: CustomPopupMenuTheme.height,
+          child: Row(
+            children: [
+              Text(
+                translate('WOL'),
+                style: style,
+              ),
+              Expanded(
+                  child: Align(
+                alignment: Alignment.centerRight,
+                child: Transform.scale(
+                    scale: 0.8,
+                    child: IconButton(
+                      icon: const Icon(Icons.edit),
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: kMinInteractiveDimension - 8,
+                        minHeight: kMinInteractiveDimension,
+                      ),
+                      onPressed: () {
+                        if (Navigator.canPop(context)) {
+                          Navigator.pop(context);
+                        }
+                        _wolDialog(id);
+                      },
+                    )),
+              ))
+            ],
+          )),
       proc: () {
-        bind.mainWol(id: id);
+        () async {
+          final mac =
+              (await bind.mainGetPeerOption(id: id, key: kOptionWolMac)).trim();
+          if (tab == PeerTabIndex.lan || mac.isNotEmpty) {
+            await bind.mainWol(id: id);
+            showToast(mac.isNotEmpty
+                ? '${translate('WOL is sent, machine is waking up...')} ($mac)'
+                : translate('WOL is sent, machine is waking up...'));
+          } else {
+            _wolDialog(id);
+          }
+        }();
       },
       padding: menuPadding,
       dismissOnClicked: true,
@@ -1086,6 +1124,9 @@ class RecentPeerCard extends BasePeerCard {
 
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
+    if (!isIOS && !isWeb) {
+      menuItems.add(_wolAction(context, peer.id));
+    }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
@@ -1129,6 +1170,9 @@ class FavoritePeerCard extends BasePeerCard {
       BuildContext context) async {
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
+    if (!isIOS && !isWeb) {
+      menuItems.add(_wolAction(context, peer.id));
+    }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
@@ -1171,7 +1215,9 @@ class DiscoveredPeerCard extends BasePeerCard {
 
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
-    menuItems.add(_wolAction(peer.id));
+    if (!isIOS && !isWeb) {
+      menuItems.add(_wolAction(context, peer.id));
+    }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
@@ -1209,6 +1255,9 @@ class AddressBookPeerCard extends BasePeerCard {
       BuildContext context) async {
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
+    if (!isIOS && !isWeb) {
+      menuItems.add(_wolAction(context, peer.id));
+    }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
@@ -1345,8 +1394,11 @@ class MyGroupPeerCard extends BasePeerCard {
   Future<List<MenuEntryBase<String>>> _buildMenuItems(
       BuildContext context) async {
     final menuItems = await _buildConnectionMenuItems(context);
-    if (isWindows || gFFI.userModel.userName.isNotEmpty) {
+    if ((!isIOS && !isWeb) || isWindows || gFFI.userModel.userName.isNotEmpty) {
       menuItems.add(MenuEntryDivider());
+    }
+    if (!isIOS && !isWeb) {
+      menuItems.add(_wolAction(context, peer.id));
     }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
@@ -1471,6 +1523,89 @@ void _rdpDialog(String id) async {
                     ),
                   ],
                 ))
+          ],
+        ),
+      ),
+      actions: [
+        dialogButton("Cancel", onPressed: close, isOutline: true),
+        dialogButton("OK", onPressed: submit),
+      ],
+      onSubmit: submit,
+      onCancel: close,
+    );
+  });
+}
+
+void _wolDialog(String id) async {
+  final mac = await bind.mainGetPeerOption(id: id, key: kOptionWolMac);
+  final auto = await bind.mainGetPeerOption(id: id, key: kOptionWolAuto);
+  final macController = TextEditingController(text: mac);
+  final wolAuto = (auto == 'Y').obs;
+  final macError = ''.obs;
+  final macPattern = RegExp(r'^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$');
+
+  gFFI.dialogManager.show((setState, close, context) {
+    submit() async {
+      final raw = macController.text.trim();
+      if (raw.isNotEmpty && !macPattern.hasMatch(raw)) {
+        macError.value = translate('Invalid MAC address');
+        return;
+      }
+      macError.value = '';
+      final normalized = raw.toUpperCase().replaceAll('-', ':');
+      await bind.mainSetPeerOption(
+          id: id, key: kOptionWolMac, value: normalized);
+      await bind.mainSetPeerOption(
+          id: id, key: kOptionWolAuto, value: wolAuto.value ? 'Y' : '');
+      showToast(translate('Successful'));
+      close();
+    }
+
+    return CustomAlertDialog(
+      title: Text(translate('WOL Settings')),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(minWidth: 500),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Obx(() => Row(
+                  children: [
+                    isDesktop
+                        ? ConstrainedBox(
+                            constraints: const BoxConstraints(minWidth: 140),
+                            child: Text(
+                              'MAC:',
+                              textAlign: TextAlign.right,
+                            ).marginOnly(right: 10))
+                        : SizedBox.shrink(),
+                    Expanded(
+                      child: TextField(
+                        decoration: InputDecoration(
+                          labelText: isDesktop ? null : 'MAC',
+                          hintText: 'AA:BB:CC:DD:EE:FF',
+                          errorText:
+                              macError.value.isEmpty ? null : macError.value,
+                        ),
+                        controller: macController,
+                        autofocus: true,
+                        onChanged: (_) {
+                          if (macError.value.isNotEmpty) {
+                            macError.value = '';
+                          }
+                        },
+                      ).workaroundFreezeLinuxMint(),
+                    ),
+                  ],
+                ).marginOnly(bottom: isDesktop ? 8 : 0)),
+            Obx(() => CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: Text(translate('Wake on LAN before connecting')),
+                  value: wolAuto.value,
+                  onChanged: (v) {
+                    wolAuto.value = v ?? false;
+                  },
+                )),
           ],
         ),
       ),
