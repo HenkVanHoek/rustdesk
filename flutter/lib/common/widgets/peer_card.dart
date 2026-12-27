@@ -797,6 +797,21 @@ abstract class BasePeerCard extends StatelessWidget {
     );
   }
 
+  @protected
+  MenuEntryBase<String> _scriptsAction(String id) {
+    return MenuEntryButton<String>(
+      childBuilder: (TextStyle? style) => Text(
+        translate('Scripts'),
+        style: style,
+      ),
+      proc: () {
+        _scriptsDialog(id);
+      },
+      padding: menuPadding,
+      dismissOnClicked: true,
+    );
+  }
+
   /// Only available on Windows.
   @protected
   MenuEntryBase<String> _createShortCutAction(String id) {
@@ -1086,6 +1101,9 @@ class RecentPeerCard extends BasePeerCard {
 
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
+    if (isDesktop) {
+      menuItems.add(_scriptsAction(peer.id));
+    }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
@@ -1129,6 +1147,9 @@ class FavoritePeerCard extends BasePeerCard {
       BuildContext context) async {
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
+    if (isDesktop) {
+      menuItems.add(_scriptsAction(peer.id));
+    }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
@@ -1172,6 +1193,9 @@ class DiscoveredPeerCard extends BasePeerCard {
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
     menuItems.add(_wolAction(peer.id));
+    if (isDesktop) {
+      menuItems.add(_scriptsAction(peer.id));
+    }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
@@ -1209,6 +1233,9 @@ class AddressBookPeerCard extends BasePeerCard {
       BuildContext context) async {
     final menuItems = await _buildConnectionMenuItems(context);
     menuItems.add(MenuEntryDivider());
+    if (isDesktop) {
+      menuItems.add(_scriptsAction(peer.id));
+    }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
     }
@@ -1345,8 +1372,11 @@ class MyGroupPeerCard extends BasePeerCard {
   Future<List<MenuEntryBase<String>>> _buildMenuItems(
       BuildContext context) async {
     final menuItems = await _buildConnectionMenuItems(context);
-    if (isWindows || gFFI.userModel.userName.isNotEmpty) {
+    if (isDesktop || isWindows || gFFI.userModel.userName.isNotEmpty) {
       menuItems.add(MenuEntryDivider());
+    }
+    if (isDesktop) {
+      menuItems.add(_scriptsAction(peer.id));
     }
     if (isWindows) {
       menuItems.add(_createShortCutAction(peer.id));
@@ -1471,6 +1501,191 @@ void _rdpDialog(String id) async {
                     ),
                   ],
                 ))
+          ],
+        ),
+      ),
+      actions: [
+        dialogButton("Cancel", onPressed: close, isOutline: true),
+        dialogButton("OK", onPressed: submit),
+      ],
+      onSubmit: submit,
+      onCancel: close,
+    );
+  });
+}
+
+void _scriptsDialog(String id) async {
+  final preConnect =
+      await bind.mainGetPeerOption(id: id, key: kOptionPreConnectScript);
+  final postDisconnect =
+      await bind.mainGetPeerOption(id: id, key: kOptionPostDisconnectScript);
+  final timeoutStr =
+      await bind.mainGetPeerOption(id: id, key: kOptionScriptTimeout);
+  final modeRaw =
+      await bind.mainGetPeerOption(id: id, key: kOptionDisconnectScriptMode);
+
+  final preController = TextEditingController(text: preConnect);
+  final postController = TextEditingController(text: postDisconnect);
+  final timeoutController = TextEditingController(text: timeoutStr);
+  final initialMode =
+      (modeRaw == 'started' || modeRaw == 'always') ? modeRaw : 'connected';
+  final mode = initialMode.obs;
+  final timeoutError = ''.obs;
+
+  gFFI.dialogManager.show((setState, close, context) {
+    submit() async {
+      final timeoutTrimmed = timeoutController.text.trim();
+      if (timeoutTrimmed.isNotEmpty) {
+        final parsed = int.tryParse(timeoutTrimmed);
+        if (parsed == null || parsed < 1 || parsed > 300) {
+          timeoutError.value = translate('Enter a number between 1 and 300');
+          return;
+        }
+      }
+      timeoutError.value = '';
+      await bind.mainSetPeerOption(
+          id: id,
+          key: kOptionPreConnectScript,
+          value: preController.text.trim());
+      await bind.mainSetPeerOption(
+          id: id,
+          key: kOptionPostDisconnectScript,
+          value: postController.text.trim());
+      await bind.mainSetPeerOption(
+          id: id, key: kOptionScriptTimeout, value: timeoutTrimmed);
+      await bind.mainSetPeerOption(
+          id: id,
+          key: kOptionDisconnectScriptMode,
+          value: mode.value == 'connected' ? '' : mode.value);
+      showToast(translate('Successful'));
+      close();
+    }
+
+    return CustomAlertDialog(
+      title: Text(translate('Scripts')),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(minWidth: 520),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                ConstrainedBox(
+                    constraints: const BoxConstraints(minWidth: 160),
+                    child: Text(
+                      "${translate('Startup script')}:",
+                      textAlign: TextAlign.right,
+                    ).marginOnly(right: 10)),
+                Expanded(
+                  child: TextField(
+                    decoration: InputDecoration(
+                        hintText: translate('Command to run before connecting')),
+                    controller: preController,
+                    autofocus: true,
+                  ).workaroundFreezeLinuxMint(),
+                ),
+              ],
+            ).marginOnly(bottom: 8),
+            Row(
+              children: [
+                ConstrainedBox(
+                    constraints: const BoxConstraints(minWidth: 160),
+                    child: Text(
+                      "${translate('Disconnect script')}:",
+                      textAlign: TextAlign.right,
+                    ).marginOnly(right: 10)),
+                Expanded(
+                  child: TextField(
+                    decoration: InputDecoration(
+                        hintText:
+                            translate('Command to run after disconnecting')),
+                    controller: postController,
+                  ).workaroundFreezeLinuxMint(),
+                ),
+              ],
+            ).marginOnly(bottom: 8),
+            Obx(() => Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ConstrainedBox(
+                        constraints: const BoxConstraints(minWidth: 160),
+                        child: Text(
+                          "${translate('Run disconnect script')}:",
+                          textAlign: TextAlign.right,
+                        ).marginOnly(right: 10, top: 8)),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final entry in [
+                            ('connected', 'Only after connected'),
+                            ('started', 'After startup script or connected'),
+                            ('always', 'Always'),
+                          ])
+                            InkWell(
+                              onTap: () {
+                                mode.value = entry.$1;
+                              },
+                              borderRadius: BorderRadius.circular(4),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Radio<String>(
+                                    value: entry.$1,
+                                    groupValue: mode.value,
+                                    visualDensity: VisualDensity.compact,
+                                    materialTapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                    onChanged: (v) {
+                                      if (v != null) {
+                                        mode.value = v;
+                                      }
+                                    },
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(translate(entry.$2)),
+                                  const SizedBox(width: 8),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ).marginOnly(bottom: 8)),
+            Obx(() => Row(
+                  children: [
+                    ConstrainedBox(
+                        constraints: const BoxConstraints(minWidth: 160),
+                        child: Text(
+                          "${translate('Timeout (s)')}:",
+                          textAlign: TextAlign.right,
+                        ).marginOnly(right: 10)),
+                    Expanded(
+                      child: TextField(
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                        ],
+                        decoration: InputDecoration(
+                          hintText: '30',
+                          errorText: timeoutError.value.isEmpty
+                              ? null
+                              : timeoutError.value,
+                        ),
+                        controller: timeoutController,
+                        onChanged: (_) {
+                          if (timeoutError.value.isNotEmpty) {
+                            timeoutError.value = '';
+                          }
+                        },
+                      ).workaroundFreezeLinuxMint(),
+                    ),
+                  ],
+                ).marginOnly(bottom: 12)),
+            Text(
+              'Env: RUSTDESK_PEER_ID, RUSTDESK_HOOK (stored locally only)',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
           ],
         ),
       ),

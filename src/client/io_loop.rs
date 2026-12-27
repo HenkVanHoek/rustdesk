@@ -71,6 +71,33 @@ use std::{
     },
 };
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn wait_for_close(rx: &mut mpsc::UnboundedReceiver<Data>) {
+    loop {
+        match rx.recv().await {
+            None | Some(Data::Close) => break,
+            Some(_) => {}
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn maybe_run_post_disconnect(
+    peer_scripts: crate::peer_scripts::PeerScriptsConfig,
+    peer_id: String,
+    restarting: bool,
+    connected: bool,
+    startup_script_ran: bool,
+) {
+    if !restarting && peer_scripts.should_run_post_disconnect(connected, startup_script_ran) {
+        crate::peer_scripts::spawn_post_disconnect(
+            peer_scripts.post_disconnect,
+            peer_id,
+            peer_scripts.timeout,
+        );
+    }
+}
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     audio_sender: MediaSender,
@@ -202,8 +229,62 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
+        let peer_id = self.handler.get_id();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let peer_scripts = crate::peer_scripts::PeerScriptsConfig::load(&peer_id);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let mut startup_script_ran = false;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let mut was_connected = false;
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if !peer_scripts.pre_connect.is_empty() {
+            startup_script_ran = true;
+            #[cfg(feature = "flutter")]
+            self.handler
+                .msgbox("script-running", "", "Running startup script...", "");
+            let script_res = tokio::select! {
+                res = crate::peer_scripts::run_pre_connect(
+                    &peer_scripts.pre_connect,
+                    &peer_id,
+                    peer_scripts.timeout,
+                ) => Some(res),
+                _ = wait_for_close(&mut self.receiver) => None,
+            };
+            match script_res {
+                None => {
+                    self.handle_disconnected(round);
+                    maybe_run_post_disconnect(
+                        peer_scripts,
+                        peer_id,
+                        self.handler.is_restarting_remote_device(),
+                        false,
+                        startup_script_ran,
+                    );
+                    return;
+                }
+                Some(Err(err)) => {
+                    self.handler.on_establish_connection_error(err.to_string());
+                    self.handle_disconnected(round);
+                    maybe_run_post_disconnect(
+                        peer_scripts,
+                        peer_id,
+                        self.handler.is_restarting_remote_device(),
+                        false,
+                        startup_script_ran,
+                    );
+                    return;
+                }
+                Some(Ok(())) => {
+                    #[cfg(feature = "flutter")]
+                    self.handler
+                        .msgbox("script-running", "", "Connecting...", "");
+                }
+            }
+        }
+
         match Client::start(
-            &self.handler.get_id(),
+            &peer_id,
             key,
             token,
             conn_type,
@@ -231,6 +312,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     Err(error) => {
                         self.handler.on_error(&error.to_string());
                         self.handle_disconnected(round);
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        maybe_run_post_disconnect(
+                            peer_scripts,
+                            peer_id,
+                            self.handler.is_restarting_remote_device(),
+                            was_connected || self.is_connected,
+                            startup_script_ran,
+                        );
                         return;
                     }
                 }
@@ -253,6 +342,14 @@ impl<T: InvokeUiSession> Remote<T> {
                         tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
                     }
                     self.handle_disconnected(round);
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    maybe_run_post_disconnect(
+                        peer_scripts,
+                        peer_id,
+                        self.handler.is_restarting_remote_device(),
+                        was_connected || self.is_connected,
+                        startup_script_ran,
+                    );
                     return;
                 }
                 self.handler.update_direct(Some(direct));
@@ -314,7 +411,15 @@ impl<T: InvokeUiSession> Remote<T> {
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
                                         if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                            {
+                                                was_connected |= self.is_connected;
+                                            }
                                             break
+                                        }
+                                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                        {
+                                            was_connected |= self.is_connected;
                                         }
                                     }
                                 }
@@ -331,6 +436,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                {
+                                    was_connected |= self.is_connected;
+                                }
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
                                 }
@@ -456,6 +565,14 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         }
         self.handle_disconnected(round);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        maybe_run_post_disconnect(
+            peer_scripts,
+            peer_id,
+            self.handler.is_restarting_remote_device(),
+            was_connected || self.is_connected,
+            startup_script_ran,
+        );
         #[cfg(target_os = "android")]
         for job in &mut self.write_jobs {
             if let Err(error) = job.cancel_document().await {

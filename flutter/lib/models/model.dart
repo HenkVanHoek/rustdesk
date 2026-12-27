@@ -963,6 +963,11 @@ class FfiModel with ChangeNotifier {
       showElevationError(sessionId, type, title, text, dialogManager);
     } else if (type == 'relay-hint' || type == 'relay-hint2') {
       showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
+    } else if (type == 'script-running') {
+      dialogManager.dismissAll();
+      dialogManager.showLoading(
+          translate(text?.toString() ?? 'Running startup script...'),
+          onCancel: closeConnection);
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
     } else if (title == 'Privacy mode') {
